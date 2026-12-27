@@ -7,6 +7,9 @@ android_app_import {
     presigned: true,
     preprocessed: true,
     privileged: true,
+    // Keep the ROM-signed app separate from the legacy package parser cache.
+    relative_install_path: "PixelNowPlayingArcvelle",
+    install_path_skip_module_dir: true,
     product_specific: true,
     dex_preopt: {
         enabled: false,
