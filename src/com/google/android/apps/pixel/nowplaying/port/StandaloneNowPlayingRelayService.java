@@ -2,10 +2,14 @@ package com.google.android.apps.pixel.nowplaying.port;
 
 import android.app.Activity;
 import android.app.Application;
+import android.app.BroadcastOptions;
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Binder;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.IBinder;
 import android.os.IInterface;
@@ -18,8 +22,12 @@ import com.google.android.apps.pixel.nowplaying.port.ProtoHelper.RecognizedTrack
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Self-contained implementation of com.google.android.apps.miphone.astrea.nowplaying.aidl.INowPlayingRelayService
@@ -60,6 +68,7 @@ public class StandaloneNowPlayingRelayService extends Service {
 
             @Override
             public void onActivityPaused(Activity activity) {
+                if (currentResumedActivity == activity) currentResumedActivity = null;
             }
 
             @Override
@@ -82,6 +91,7 @@ public class StandaloneNowPlayingRelayService extends Service {
     private final ExecutorService worker = Executors.newCachedThreadPool();
     private StandaloneNowPlayingEngine engine;
     private volatile IBinder importCallbackBinder;
+    private final AtomicInteger identifyRequest = new AtomicInteger();
 
     @Override
     public void onCreate() {
@@ -166,9 +176,23 @@ public class StandaloneNowPlayingRelayService extends Service {
                 }
                 case 10: { // startMusicRecognition()
                     if (reply != null) reply.writeNoException();
-                    requestMicPermissionIfNeeded();
+                    int request = identifyRequest.incrementAndGet();
+                    Activity origin = currentResumedActivity;
                     worker.execute(() -> {
-                        RecognizedTrack track = engine.recognizeNow();
+                        RecognizedTrack track = queryLocalTrack();
+                        if (request != identifyRequest.get()) return;
+                        if (!engine.isNowPlayingEnabled() || origin == null
+                                || origin != currentResumedActivity) {
+                            sendMusicStateUpdate(false, null);
+                            return;
+                        }
+                        if (track != null) {
+                            engine.saveTrackToHistory(track);
+                        } else {
+                            requestMicPermissionIfNeeded();
+                            track = engine.recognizeNow();
+                        }
+                        if (request != identifyRequest.get()) return;
                         if (track != null) {
                             // Import into Room DB first so HomeViewModel can observe the MediaMetadata entry
                             sendDataImportUpdate(Collections.singletonList(track));
@@ -176,7 +200,9 @@ public class StandaloneNowPlayingRelayService extends Service {
                                 Thread.sleep(120);
                             } catch (InterruptedException ignored) {
                             }
-                            sendMusicStateUpdate(true, track);
+                            if (request == identifyRequest.get()) {
+                                sendMusicStateUpdate(true, track);
+                            }
                         } else {
                             sendMusicStateUpdate(false, null);
                         }
@@ -291,6 +317,48 @@ public class StandaloneNowPlayingRelayService extends Service {
             }
         }
     };
+
+    // Only the foreground Identify button asks for local playback. Do not read a
+    // previous history item or request broad media control privileges.
+    private RecognizedTrack queryLocalTrack() {
+        if (Build.VERSION.SDK_INT < 34 || !engine.isNowPlayingEnabled()) return null;
+        Activity activity = currentResumedActivity;
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return null;
+        AtomicReference<Bundle> reply = new AtomicReference<>();
+        CountDownLatch done = new CountDownLatch(1);
+        try {
+            Intent query = new Intent("com.android.systemui.nowplaying.QUERY_LOCAL_TRACK")
+                    .setPackage("com.android.systemui")
+                    .addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
+            Bundle options = BroadcastOptions.makeBasic().setShareIdentityEnabled(true).toBundle();
+            sendOrderedBroadcast(query, null, options, new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    reply.set(getResultExtras(false));
+                    done.countDown();
+                }
+            }, null, 0, null, null);
+            if (!done.await(500, TimeUnit.MILLISECONDS)) return null;
+            Bundle data = reply.get();
+            if (data == null) return null;
+            String title = data.getString("title", "").trim();
+            String artist = data.getString("artist", "").trim();
+            if (title.isEmpty() || artist.isEmpty()) return null;
+            RecognizedTrack track = new RecognizedTrack();
+            track.title = title;
+            track.artist = artist;
+            track.album = data.getString("album", "").trim();
+            track.mediaId = "sysui_" + Math.abs((title + ":" + artist).hashCode());
+            track.kgId = track.mediaId;
+            track.recognitionState = 2;
+            return track;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (RuntimeException e) {
+            Log.w(TAG, "Local track lookup unavailable", e);
+        }
+        return null;
+    }
 
     private void requestMicPermissionIfNeeded() {
         try {

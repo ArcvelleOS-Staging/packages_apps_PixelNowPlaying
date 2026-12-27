@@ -102,16 +102,19 @@ public final class StandaloneNowPlayingEngine {
     private StandaloneNowPlayingEngine(Context context) {
         this.context = context;
         this.prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        syncInitialSettingsToSystemUi();
-    }
-
-    private void syncInitialSettingsToSystemUi() {
-        String mapped = mapMediaPlayerKey(getDefaultMediaPlayer());
-        sendSystemUiSettingsUpdate(
-                isNowPlayingEnabled(),
-                null,
-                null,
-                mapped.isEmpty() ? null : mapped);
+        // A replacement package has fresh preferences. Leave SystemUI's existing
+        // switches and player selection alone until the user changes them.
+        if (!prefs.contains("now_playing_enabled")) {
+            try {
+                int enabled = Settings.Secure.getInt(
+                        context.getContentResolver(), "shinkai_now_playing_enabled", -1);
+                if (enabled == 0 || enabled == 1) {
+                    prefs.edit().putBoolean("now_playing_enabled", enabled == 1).apply();
+                }
+            } catch (SecurityException ignored) {
+                // Fall back to the local default without writing system settings.
+            }
+        }
     }
 
     public boolean isNowPlayingEnabled() {
@@ -245,10 +248,6 @@ public final class StandaloneNowPlayingEngine {
         if ("applemusic".equals(lower)) return "com.apple.android.music";
         if ("youtube".equals(lower)) return "com.google.android.youtube";
         return value;
-    }
-
-    private String mapMediaPlayerKey(String pkg) {
-        return resolvePackageName(pkg);
     }
 
     private void sendSystemUiSettingsUpdate(
