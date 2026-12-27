@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import zipfile
 
+DEFAULT_KEY = Path("vendor/arcvelle-priv/keys/nowplaying/arcvelle-nowplaying")
 SOURCE = "3d160f9b5b4d0ced7262baa4863da8b3258fc163616b2d25fc98941512bda166"
 CERT = "9b99da770883e902e0f4d0bc3f47bc4ab71d0799731d5b6ff084aea1cde567f3"
 
@@ -78,6 +79,8 @@ def build(args, work):
     sdk = Path("prebuilts/sdk/current/public/android.jar")
     key = Path(str(args.key) + ".pk8")
     cert = Path(str(args.key) + ".x509.pem")
+    if not key.is_file() or not cert.is_file():
+        raise SystemExit(f"Missing signing pair for {args.key}. Both .pk8 and .x509.pem are required.")
     if hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest() != CERT:
         raise ValueError("Unexpected signing certificate")
     if hashlib.sha256(args.input.read_bytes()).hexdigest() != SOURCE:
@@ -120,7 +123,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--key", required=True, type=Path, help="Key prefix without .pk8")
+    parser.add_argument(
+        "--key", type=Path, default=DEFAULT_KEY,
+        help="Signing key prefix without .pk8 or .x509.pem (default: %(default)s)",
+    )
     parser.add_argument("--version", required=True, type=int)
     with tempfile.TemporaryDirectory() as tmp:
         build(parser.parse_args(), Path(tmp))
