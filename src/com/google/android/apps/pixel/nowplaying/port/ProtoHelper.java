@@ -140,17 +140,23 @@ public final class ProtoHelper {
         return out.toByteArray();
     }
 
-    /**
-     * Encodes MediaMetadataList (ddk / fyz) for callback transaction 2 (onDataImportUpdate).
-     */
-    public static byte[] encodeMediaMetadataList(List<RecognizedTrack> tracks) {
+    /** Keep each history callback small even when restoring a long history. */
+    static List<byte[]> encodeHistoryPages(List<RecognizedTrack> tracks) {
+        final int maxBytes = 48 * 1024;
+        List<byte[]> pages = new ArrayList<>();
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        if (tracks != null) {
-            for (RecognizedTrack t : tracks) {
-                writeBytes(out, 1, encodeMediaMetadataItem(t));
+        for (RecognizedTrack track : tracks) {
+            byte[] item = encodeMediaMetadataItem(track);
+            // Include room for the field tag and length varint.
+            if (out.size() > 0 && out.size() + item.length + 6 > maxBytes) {
+                pages.add(out.toByteArray());
+                out.reset();
             }
+            writeBytes(out, 1, item);
         }
-        return out.toByteArray();
+        // The client also expects a response when the history is empty.
+        pages.add(out.toByteArray());
+        return pages;
     }
 
     /**

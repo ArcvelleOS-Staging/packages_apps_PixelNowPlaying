@@ -8,13 +8,17 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.database.ContentObserver;
 import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
 import android.os.IInterface;
+import android.os.Looper;
 import android.os.Parcel;
 import android.os.RemoteException;
+import android.provider.Settings;
 import android.util.Log;
 
 import com.google.android.apps.pixel.nowplaying.port.ProtoHelper.RecognizedTrack;
@@ -93,11 +97,66 @@ public class StandaloneNowPlayingRelayService extends Service {
     private volatile IBinder importCallbackBinder;
     private final AtomicInteger identifyRequest = new AtomicInteger();
 
+    private final ExecutorService historyWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService artworkWorker = Executors.newSingleThreadExecutor();
+    private final ContentObserver historyObserver = new ContentObserver(
+            new Handler(Looper.getMainLooper())) {
+        @Override
+        public void onChange(boolean selfChange) {
+            importNewTracks();
+        }
+    };
+    private boolean observingHistory;
+
+    private synchronized void importNewTracks() {
+        IBinder callback = importCallbackBinder;
+        if (callback == null || historyWorker.isShutdown()) return;
+        historyWorker.execute(() -> {
+            if (callback != importCallbackBinder || !engine.isNowPlayingEnabled()) return;
+            // Only rows imported in this pass, regardless of the UI's timestamp cursor.
+            List<RecognizedTrack> tracks = engine.getHistoryAfterTimestamp(Long.MAX_VALUE);
+            if (callback != importCallbackBinder || tracks.isEmpty()) return;
+            sendDataImportUpdate(tracks);
+            requestArtwork(tracks, callback);
+        });
+    }
+
+    private synchronized void requestArtwork(List<RecognizedTrack> tracks, IBinder callback) {
+        if (artworkWorker.isShutdown()) return;
+        int requested = 0;
+        for (RecognizedTrack track : tracks) {
+            if (!track.albumArtUrl.isEmpty() || !track.mediaId.startsWith("sysui_")) continue;
+            artworkWorker.execute(() -> {
+                if (callback == importCallbackBinder && engine.isNowPlayingEnabled()
+                        && engine.fillMissingArtwork(track) && callback == importCallbackBinder) {
+                    sendDataImportUpdate(Collections.singletonList(track));
+                }
+            });
+            if (++requested == 5) break;
+        }
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
         ensureActivityTracker(getApplication());
         engine = StandaloneNowPlayingEngine.getInstance(getApplicationContext());
+        try {
+            getContentResolver().registerContentObserver(
+                    Settings.Secure.getUriFor("now_playing_history"), false, historyObserver);
+            observingHistory = true;
+        } catch (SecurityException e) {
+            Log.w(TAG, "Live history unavailable, using history requests", e);
+        }
+    }
+
+    @Override
+    public synchronized void onDestroy() {
+        importCallbackBinder = null;
+        if (observingHistory) getContentResolver().unregisterContentObserver(historyObserver);
+        historyWorker.shutdown();
+        artworkWorker.shutdownNow();
+        super.onDestroy();
     }
 
     @Override
@@ -130,6 +189,7 @@ public class StandaloneNowPlayingRelayService extends Service {
             switch (code) {
                 case 2: { // registerCallback(INowPlayingImportCallback)
                     importCallbackBinder = data.readStrongBinder();
+                    importNewTracks();
                     if (reply != null) reply.writeNoException();
                     return true;
                 }
@@ -153,13 +213,13 @@ public class StandaloneNowPlayingRelayService extends Service {
                 }
                 case 6: { // requestRecognitionHistory()
                     if (reply != null) reply.writeNoException();
-                    worker.execute(() -> sendHistoryPage(0L, false, 0L));
+                    queueHistoryPage(0L, false, 0L);
                     return true;
                 }
                 case 7: { // requestRecognitionHistoryAfterTimestamp(long)
                     long ts = data.readLong();
                     if (reply != null) reply.writeNoException();
-                    worker.execute(() -> sendHistoryPage(ts, false, 0L));
+                    queueHistoryPage(ts, false, 0L);
                     return true;
                 }
                 case 8: { // setNowPlayingEnabled(boolean)
@@ -291,7 +351,7 @@ public class StandaloneNowPlayingRelayService extends Service {
                 case 24: { // requestRecognitionHistoryWithAck(long)
                     long ts = data.readLong();
                     if (reply != null) reply.writeNoException();
-                    worker.execute(() -> sendHistoryPage(ts, true, System.currentTimeMillis()));
+                    queueHistoryPage(ts, true, System.currentTimeMillis());
                     return true;
                 }
                 case 25: // ackDataImport(long)
@@ -431,47 +491,49 @@ public class StandaloneNowPlayingRelayService extends Service {
         }
     }
 
+    private synchronized void queueHistoryPage(long since, boolean withToken, long token) {
+        if (!historyWorker.isShutdown()) {
+            historyWorker.execute(() -> sendHistoryPage(since, withToken, token));
+        }
+    }
+
     private void sendHistoryPage(long afterTimestamp, boolean withToken, long token) {
         IBinder cb = importCallbackBinder;
         if (cb == null) return;
         List<RecognizedTrack> tracks = engine.getHistoryAfterTimestamp(afterTimestamp);
-        byte[] protoBytes = ProtoHelper.encodeMediaMetadataList(tracks);
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
-        try {
-            data.writeInterfaceToken(DESCRIPTOR_IMPORT_CALLBACK);
-            data.writeByteArray(protoBytes);
-            if (withToken) {
-                data.writeLong(token);
-                cb.transact(8, data, reply, 0);
-            } else {
-                cb.transact(2, data, reply, 0);
-                reply.readException();
-            }
-        } catch (Throwable t) {
-            Log.w(TAG, "sendHistoryPage error", t);
-        } finally {
-            data.recycle();
-            reply.recycle();
-        }
+        sendHistory(cb, tracks, withToken, token);
+        requestArtwork(tracks, cb);
     }
 
     private void sendDataImportUpdate(List<RecognizedTrack> tracks) {
         IBinder cb = importCallbackBinder;
-        if (cb == null) return;
-        byte[] protoBytes = ProtoHelper.encodeMediaMetadataList(tracks);
-        Parcel data = Parcel.obtain();
-        Parcel reply = Parcel.obtain();
-        try {
-            data.writeInterfaceToken(DESCRIPTOR_IMPORT_CALLBACK);
-            data.writeByteArray(protoBytes);
-            cb.transact(2, data, reply, 0);
-            reply.readException();
-        } catch (Throwable t) {
-            Log.w(TAG, "sendDataImportUpdate error", t);
-        } finally {
-            data.recycle();
-            reply.recycle();
+        if (cb != null) sendHistory(cb, tracks, false, 0L);
+    }
+
+    private void sendHistory(IBinder cb, List<RecognizedTrack> tracks, boolean withToken, long token) {
+        List<byte[]> pages = ProtoHelper.encodeHistoryPages(tracks);
+        for (int i = 0; i < pages.size(); i++) {
+            if (cb != importCallbackBinder) return;
+            Parcel data = Parcel.obtain();
+            Parcel reply = Parcel.obtain();
+            try {
+                data.writeInterfaceToken(DESCRIPTOR_IMPORT_CALLBACK);
+                data.writeByteArray(pages.get(i));
+                // Only the last callback completes a tokenized request.
+                if (withToken && i == pages.size() - 1) {
+                    data.writeLong(token);
+                    cb.transact(8, data, reply, 0);
+                } else {
+                    cb.transact(2, data, reply, 0);
+                    reply.readException();
+                }
+            } catch (RemoteException | RuntimeException e) {
+                Log.w(TAG, "Unable to deliver Now Playing history", e);
+                return;
+            } finally {
+                data.recycle();
+                reply.recycle();
+            }
         }
     }
 

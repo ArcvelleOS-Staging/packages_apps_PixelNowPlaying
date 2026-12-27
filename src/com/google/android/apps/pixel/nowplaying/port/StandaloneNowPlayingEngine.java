@@ -827,7 +827,8 @@ public final class StandaloneNowPlayingEngine {
 
     // ---- History & Favorites Persistence ----
     public synchronized List<RecognizedTrack> getHistoryAfterTimestamp(long afterTimestamp) {
-        syncFromSystemUiHistory();
+        Set<Long> imported = new HashSet<>();
+        syncFromSystemUiHistory(imported);
         List<RecognizedTrack> list = new ArrayList<>();
         try {
             String raw = prefs.getString("history_json", "[]");
@@ -835,7 +836,8 @@ public final class StandaloneNowPlayingEngine {
             for (int i = 0; i < arr.length(); i++) {
                 JSONObject o = arr.getJSONObject(i);
                 long ts = o.optLong("timestamp", 0L);
-                if (ts > afterTimestamp) {
+                // An on-demand result may already have advanced the app's history cursor.
+                if (ts > afterTimestamp || imported.contains(ts)) {
                     RecognizedTrack t = new RecognizedTrack();
                     t.mediaId = o.optString("mediaId", "");
                     t.kgId = o.optString("kgId", t.mediaId);
@@ -862,12 +864,9 @@ public final class StandaloneNowPlayingEngine {
         return list;
     }
 
-    /**
-     * Imports tracks recognized on the lock screen by SystemUI's NowPlayingController
-     * (stored in Settings.Secure.now_playing_history) into this app's local history so both
-     * lock screen and Pixel Now Playing app stay in sync.
-     */
-    private synchronized void syncFromSystemUiHistory() {
+    // SystemUI keeps unconfirmed entries across restarts. A replay of a committed page
+    // still needs a receipt, but must not create another entry in the app.
+    private void syncFromSystemUiHistory(Set<Long> imported) {
         try {
             String sysRaw = Settings.Secure.getString(
                     context.getContentResolver(), "now_playing_history");
@@ -889,12 +888,17 @@ public final class StandaloneNowPlayingEngine {
                 }
             }
 
-            boolean modified = false;
+            Set<Long> page = new HashSet<>();
+            Set<Long> added = new HashSet<>();
+            long clearedAt = prefs.getLong("history_cleared_at", 0L);
             for (int i = 0; i < sysArr.length(); i++) {
                 JSONObject item = sysArr.optJSONObject(i);
                 if (item == null) continue;
                 long ts = item.optLong("timestamp", 0L);
-                if (ts <= 0L || existingTimestamps.contains(ts)) continue;
+                if (ts <= 0L) continue;
+                long id = item.optLong("queueId", 0L);
+                if (id > 0) page.add(id);
+                if (ts <= clearedAt || existingTimestamps.contains(ts)) continue;
 
                 String title = item.optString("rawTitle", "").trim();
                 if (title.isEmpty()) {
@@ -908,20 +912,6 @@ public final class StandaloneNowPlayingEngine {
                 String url = item.optString("url", "").trim();
                 boolean fav = item.optBoolean("favorite", false);
                 String mediaId = "sysui_" + Math.abs((title + ":" + artist).hashCode());
-                if (coverArt.isEmpty()) {
-                    RecognizedTrack tmp = new RecognizedTrack();
-                    tmp.title = title;
-                    tmp.artist = artist;
-                    tmp.album = album;
-                    enrichTrackAlbumArtAndLinks(tmp);
-                    if (!tmp.albumArtUrl.isEmpty()) {
-                        coverArt = tmp.albumArtUrl;
-                    }
-                    if (album.isEmpty() && !tmp.album.isEmpty()) {
-                        album = tmp.album;
-                    }
-                }
-
                 JSONObject entry = new JSONObject();
                 entry.put("mediaId", mediaId);
                 entry.put("kgId", mediaId);
@@ -941,43 +931,53 @@ public final class StandaloneNowPlayingEngine {
                 entry.put("playerUrls", urls);
 
                 localArr.put(entry);
+                added.add(ts);
                 existingTimestamps.add(ts);
-                modified = true;
             }
 
-            int backfilled = 0;
-            for (int i = localArr.length() - 1; i >= 0 && backfilled < 5; i--) {
-                JSONObject o = localArr.optJSONObject(i);
-                if (o == null) continue;
-                String existingArt = normalizeHttpsUrl(o.optString("albumArtUrl", ""));
-                if (!existingArt.isEmpty()) {
-                    if (!existingArt.equals(o.optString("albumArtUrl", ""))) {
-                        o.put("albumArtUrl", existingArt);
-                        modified = true;
-                    }
-                    continue;
-                }
-                String tTitle = o.optString("title", "").trim();
-                String tArtist = o.optString("artist", "").trim();
-                if (tTitle.isEmpty()) continue;
-                RecognizedTrack tmp = new RecognizedTrack();
-                tmp.title = tTitle;
-                tmp.artist = tArtist;
-                tmp.album = o.optString("album", "").trim();
-                enrichTrackAlbumArtAndLinks(tmp);
-                if (!tmp.albumArtUrl.isEmpty()) {
-                    o.put("albumArtUrl", tmp.albumArtUrl);
-                    modified = true;
-                }
-                backfilled++;
+            // A failed commit can still change the in-memory preferences. Retry the disk
+            // write on replay before acknowledging even an entirely duplicate page.
+            if (added.isEmpty() && page.isEmpty()) return;
+            if (!prefs.edit().putString("history_json", localArr.toString()).commit()) {
+                Log.w(TAG, "Could not persist Now Playing history");
+                return;
             }
-
-            if (modified) {
-                prefs.edit().putString("history_json", localArr.toString()).apply();
-                Log.i(TAG, "Synced lockscreen Now Playing history from SystemUI");
+            imported.addAll(added);
+            if (!page.isEmpty()) {
+                long[] ids = new long[page.size()];
+                int index = 0;
+                for (long id : page) ids[index++] = id;
+                Intent receipt = new Intent(ACTION_UPDATE_SYSTEMUI_SETTINGS);
+                receipt.setPackage(SYSTEMUI_PACKAGE);
+                receipt.putExtra("history_ack_ids", ids);
+                context.sendBroadcast(receipt);
             }
         } catch (Throwable t) {
             Log.w(TAG, "Failed syncing SystemUI Now Playing history", t);
+        }
+    }
+
+    // Artwork is optional. Never hold the history lock during an online lookup.
+    public boolean fillMissingArtwork(RecognizedTrack track) {
+        enrichTrackAlbumArtAndLinks(track);
+        if (track.albumArtUrl.isEmpty()) return false;
+        synchronized (this) {
+            try {
+                JSONArray history = new JSONArray(prefs.getString("history_json", "[]"));
+                for (int i = history.length() - 1; i >= 0; i--) {
+                    JSONObject entry = history.optJSONObject(i);
+                    if (entry == null || entry.optLong("timestamp") != track.timestamp
+                            || !track.mediaId.equals(entry.optString("mediaId"))) continue;
+                    if (!entry.optString("albumArtUrl").isEmpty()) return false;
+                    entry.put("albumArtUrl", track.albumArtUrl);
+                    track.isFavorite = entry.optBoolean("isFavorite", false);
+                    prefs.edit().putString("history_json", history.toString()).apply();
+                    return true;
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to update history artwork", e);
+            }
+            return false;
         }
     }
 
@@ -1037,7 +1037,8 @@ public final class StandaloneNowPlayingEngine {
 
     public synchronized void clearAllHistory() {
         try {
-            prefs.edit().putString("history_json", "[]").apply();
+            prefs.edit().putString("history_json", "[]")
+                    .putLong("history_cleared_at", System.currentTimeMillis()).apply();
             Intent intent = new Intent("com.android.systemui.nowplaying.ACTION_UPDATE_SETTINGS");
             intent.setPackage("com.android.systemui");
             intent.putExtra("clear_history", true);
