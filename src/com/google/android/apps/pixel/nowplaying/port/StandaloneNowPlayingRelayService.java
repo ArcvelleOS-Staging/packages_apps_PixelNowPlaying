@@ -260,8 +260,19 @@ public class StandaloneNowPlayingRelayService extends Service {
                                 Thread.sleep(120);
                             } catch (InterruptedException ignored) {
                             }
-                            if (request == identifyRequest.get()) {
-                                sendMusicStateUpdate(true, track);
+                            IBinder callback = importCallbackBinder;
+                            if (request != identifyRequest.get() || callback == null) return;
+                            sendMusicStateUpdate(true, track);
+                            // Keep a slow cover lookup off the recognition and history paths.
+                            if (track.mediaId.startsWith("sysui_") && track.albumArtUrl.isEmpty()
+                                    && origin == currentResumedActivity && engine.isNowPlayingEnabled()
+                                    && engine.fillMissingArtwork(track)
+                                    && callback == importCallbackBinder
+                                    && engine.isNowPlayingEnabled()) {
+                                sendDataImportUpdate(Collections.singletonList(track));
+                                if (request == identifyRequest.get() && origin == currentResumedActivity) {
+                                    sendMusicStateUpdate(true, track);
+                                }
                             }
                         } else {
                             sendMusicStateUpdate(false, null);
@@ -408,6 +419,8 @@ public class StandaloneNowPlayingRelayService extends Service {
             track.title = title;
             track.artist = artist;
             track.album = data.getString("album", "").trim();
+            track.albumArtUrl = StandaloneNowPlayingEngine.normalizeHttpsUrl(
+                    data.getString("coverArt", ""));
             track.mediaId = "sysui_" + Math.abs((title + ":" + artist).hashCode());
             track.kgId = track.mediaId;
             track.recognitionState = 2;

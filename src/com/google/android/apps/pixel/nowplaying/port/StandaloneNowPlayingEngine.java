@@ -774,7 +774,7 @@ public final class StandaloneNowPlayingEngine {
     /**
      * Fetches high-res 600x600 album art and streaming links if not already present on the track.
      */
-    private static String normalizeHttpsUrl(String url) {
+    static String normalizeHttpsUrl(String url) {
         if (url == null) return "";
         String t = url.trim();
         if (t.startsWith("http://")) return "https://" + t.substring(7);
@@ -992,7 +992,13 @@ public final class StandaloneNowPlayingEngine {
                     if (existing.optBoolean("isFavorite", false)) {
                         track.isFavorite = true;
                     }
-                    break;
+                    if (track.albumArtUrl.isEmpty()
+                            && track.title.equals(existing.optString("title"))
+                            && track.artist.equals(existing.optString("artist"))
+                            && (track.album.isEmpty() || track.album.equals(existing.optString("album")))) {
+                        track.albumArtUrl = normalizeHttpsUrl(existing.optString("albumArtUrl"));
+                    }
+                    if (!track.albumArtUrl.isEmpty()) break;
                 }
             }
             JSONObject o = new JSONObject();
